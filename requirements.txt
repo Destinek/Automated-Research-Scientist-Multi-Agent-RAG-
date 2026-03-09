@@ -1,0 +1,13 @@
+langchain-openai        # LLM integration (ChatOpenAI for grounded answering)
+langgraph               # State management & orchestration
+langsmith               # Observability & tracing
+tavily-python           # Optimized search for AI agents
+pypdf                   # PDF parsing
+ragas                   # Evaluation framework
+python-dotenv           # Environment variable management
+
+# --- RAG Pipeline Dependencies ---
+pgvector                # PostgreSQL vector similarity search extension
+asyncpg                 # Async PostgreSQL driver (matches async node pattern)
+sentence-transformers   # Local HuggingFace embedding models (all-MiniLM-L6-v2)
+langchain-text-splitters # Document chunking (RecursiveCharacterTextSplitter)

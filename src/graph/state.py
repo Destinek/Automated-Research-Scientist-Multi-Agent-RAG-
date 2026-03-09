@@ -63,9 +63,15 @@ class ResearchState(TypedDict, total=False):
     final_report: str
     """The synthesized research report delivered to user"""
     
+    # RAG Retrieval Audit Trail
+    retrieved_chunks: Annotated[List[dict], operator.add]
+    """Chunks retrieved from PGVector during research, for observability.
+    Each entry: {'step': str, 'chunk_id': int, 'similarity': float, 'content_preview': str}
+    Append-only so the full retrieval history is preserved across loop-back iterations."""
+
     # Observability & Debugging
     processing_log: Annotated[List[dict], operator.add]
     """Each node appends structured logs: {'timestamp', 'node', 'action', 'status'}"""
-    
+
     error_message: str
     """If a node fails, document the error for graceful handling"""
