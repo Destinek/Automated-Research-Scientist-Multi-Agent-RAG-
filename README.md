@@ -1,4 +1,4 @@
-# Automated Research Scientist
+can # Automated Research Scientist
 
 A multi-agent research pipeline built with **LangGraph** that automates complex research queries using a RAG (Retrieval-Augmented Generation) architecture.
 

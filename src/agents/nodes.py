@@ -92,11 +92,10 @@ async def planner_node(state: ResearchState) -> dict[str, Any]:
             }
         
         # ===== PLANNING LOGIC =====
-        # In production, this would call Claude/GPT with a prompt like:
-        # "Given this research query, break it into 3-5 specific search tasks"
-        
-        # For now, we'll use a simple heuristic planner (replace with LLM later)
-        planner_steps = _generate_research_plan(query, research_context)
+        # Try LLM-based planning first, fall back to heuristic if unavailable.
+        planner_steps = await _llm_generate_plan(query, research_context)
+        if not planner_steps:
+            planner_steps = _generate_research_plan(query, research_context)
         
         # ===== HALLUCINATION CHECK =====
         # Validate the plan makes sense
@@ -250,69 +249,87 @@ async def research_node(state: ResearchState) -> dict[str, Any]:
         for i, step in enumerate(planner_steps, 1):
             try:
                 if rag_available:
-                    # ===== ENHANCED PATH: Vector Retrieval =====
-                    # This path runs when both sentence-transformers and PGVector
-                    # are available. It performs real semantic search.
-                    from src.tools.embeddings import embed_text
-                    from src.tools.vector_store import query_similar, store_chunk
+                    # ===== ENHANCED PATH: Fetch → Chunk → Store → Retrieve =====
+                    from src.tools.embeddings import embed_text, embed_texts
+                    from src.tools.vector_store import query_similar, store_chunks
+                    from src.tools.fetchers import fetch_content
+                    from src.tools.chunking import chunk_text
 
-                    # Step A: Embed the planner step into a 384-dim vector.
-                    # This converts "search for RAG papers" into a numeric
-                    # representation that can be compared against stored chunks.
+                    # Step A: Embed the planner step to query existing knowledge.
                     step_embedding = embed_text(step)
 
-                    # Step B: Query PGVector for the 5 most similar chunks.
-                    # threshold=0.3 is intentionally low for research (we'd
-                    # rather surface loosely-related content than miss something).
-                    # DECISION: threshold=0.3 (not 0.7) because research queries
-                    # are often broad and we want high recall. The analyzer_node
-                    # handles quality filtering downstream.
+                    # Step B: Query PGVector for similar chunks from past runs.
+                    # threshold=0.3 for high recall — analyzer filters quality.
                     similar_chunks = await query_similar(
                         query_embedding=step_embedding,
                         top_k=5,
                         threshold=0.3,
                     )
+                    for chunk in similar_chunks:
+                        retrieved_chunks.append({
+                            "step": step,
+                            "chunk_id": chunk["id"],
+                            "similarity": chunk["similarity"],
+                            "content_preview": chunk["content"][:100],
+                        })
 
-                    # Step C: Format retrieved chunks into a readable result.
-                    # Each result includes the similarity score so the analyzer
-                    # can weight more-relevant chunks higher.
-                    if similar_chunks:
-                        context_parts = []
-                        for j, chunk in enumerate(similar_chunks):
-                            context_parts.append(
-                                f"  [Source {j+1}, similarity={chunk['similarity']:.2f}]: "
-                                f"{chunk['content']}"
+                    # Step C: Fetch real content for this step (Tavily or ArXiv).
+                    # This is the key fix — instead of storing the step string,
+                    # we fetch actual research content and store that instead.
+                    fetched_sources = await fetch_content(step, max_results=3)
+
+                    # Step D: Chunk, embed, and store the fetched content.
+                    # Each source is split into ≤500-char chunks, embedded,
+                    # and stored with metadata for traceability.
+                    if fetched_sources:
+                        chunks_to_store = []
+                        for source in fetched_sources:
+                            text_chunks = chunk_text(source["content"])
+                            chunk_embeddings = embed_texts(text_chunks)
+                            for chunk_text_val, embedding in zip(text_chunks, chunk_embeddings):
+                                chunks_to_store.append({
+                                    "content": chunk_text_val,
+                                    "embedding": embedding,
+                                    "metadata": {
+                                        "query": state.get("query", ""),
+                                        "step_index": i,
+                                        "iteration": state.get("iteration_count", 0),
+                                        "source": source["source"],
+                                        "title": source["title"],
+                                        "url": source["url"],
+                                    },
+                                })
+                        if chunks_to_store:
+                            await store_chunks(chunks_to_store)
+                            logger.info(
+                                f"Step {i}: stored {len(chunks_to_store)} content chunks "
+                                f"from {len(fetched_sources)} sources"
                             )
-                            # Track chunks for audit trail (appended to state)
-                            retrieved_chunks.append({
-                                "step": step,
-                                "chunk_id": chunk["id"],
-                                "similarity": chunk["similarity"],
-                                "content_preview": chunk["content"][:100],
-                            })
-                        result = (
-                            f"[Result {i}] {step}\n\n"
-                            f"Retrieved {len(similar_chunks)} relevant chunks:\n"
-                            + "\n".join(context_parts)
-                        )
-                    else:
-                        result = (
-                            f"[Result {i}] {step}\n\n"
-                            f"(No similar chunks found in vector store)"
-                        )
 
-                    # Step D: Store this step as a new chunk for future retrieval.
-                    # This means the vector store grows over time — each pipeline
-                    # run enriches the knowledge base for future runs.
-                    await store_chunk(
-                        content=f"Research step: {step}",
-                        embedding=step_embedding,
-                        metadata={
-                            "query": state.get("query", ""),
-                            "step_index": i,
-                            "iteration": state.get("iteration_count", 0),
-                        },
-                    )
+                    # Step E: Format the result with fetched content + past chunks.
+                    result_parts = [f"[Result {i}] {step}\n"]
+
+                    if fetched_sources:
+                        result_parts.append(f"Fetched {len(fetched_sources)} sources:")
+                        for j, src in enumerate(fetched_sources):
+                            preview = src["content"][:300]
+                            result_parts.append(
+                                f"  [Source {j+1} ({src['source']}): {src['title']}]\n"
+                                f"  {preview}..."
+                            )
+
+                    if similar_chunks:
+                        result_parts.append(f"\nRelevant past findings ({len(similar_chunks)} chunks):")
+                        for chunk in similar_chunks:
+                            result_parts.append(
+                                f"  [similarity={chunk['similarity']:.2f}]: "
+                                f"{chunk['content'][:150]}"
+                            )
+
+                    if not fetched_sources and not similar_chunks:
+                        result_parts.append("(No content fetched and no past chunks found)")
+
+                    result = "\n".join(result_parts)
                 else:
                     # ===== FALLBACK PATH: Original Heuristic =====
                     # When RAG tools are not available (no DB, no model),
@@ -565,10 +582,9 @@ async def report_writer_node(state: ResearchState) -> dict[str, Any]:
             }
         
         # ===== REPORT WRITING LOGIC =====
-        # In production, this would call an LLM with a prompt like:
-        # "Write a research report based on this synthesis and original query"
-        
-        final_report = f"Final Report for Query: {query}\n\n{synthesis}"
+        final_report = await _llm_write_report(query, synthesis)
+        if not final_report:
+            final_report = f"Final Report for Query: {query}\n\n{synthesis}"
         
         # ===== LOG & RETURN =====
         log_entry = {
@@ -606,31 +622,76 @@ async def report_writer_node(state: ResearchState) -> dict[str, Any]:
         }
 
 
+async def _llm_generate_plan(query: str, context: str = "") -> list[str]:
+    """
+    Use GPT-4o-mini to decompose a research query into focused search steps.
+
+    Returns a list of 4-5 specific search queries, or an empty list if the
+    API key is absent or the call fails (caller falls back to heuristic).
+    """
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return []
+
+    try:
+        from langchain_openai import ChatOpenAI
+
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.0, api_key=api_key)
+
+        context_line = f"\nAdditional context: {context}" if context else ""
+        prompt = (
+            "You are a research planner. Break the following research question into "
+            "4-5 specific, focused search queries that together will give comprehensive coverage.\n\n"
+            "Rules:\n"
+            "- Each query should be a self-contained search string (not a sentence or instruction)\n"
+            "- Vary the angle: cover overview, recent advances, applications, and limitations\n"
+            "- Be specific — avoid generic terms like 'research' or 'studies'\n"
+            "- Output ONLY the queries, one per line, no numbering or bullet points\n\n"
+            f"Research question: {query}{context_line}\n\n"
+            "Search queries:"
+        )
+
+        response = await llm.ainvoke(prompt)
+        lines = [l.strip() for l in response.content.strip().splitlines() if l.strip()]
+
+        if lines:
+            logger.info(f"LLM planner generated {len(lines)} steps for: {query[:60]}")
+            return lines
+
+    except Exception as e:
+        logger.warning(f"LLM planner failed, falling back to heuristic: {e}")
+
+    return []
+
+
 def _generate_research_plan(query: str, context: str = "") -> list[str]:
     """
     Generate research steps for a query.
-    
-    This is a placeholder using simple heuristics. In production, you'd call:
+
+    Each step is a focused search query derived from the original. All steps
+    carry the core topic so that ArXiv/Tavily fetches return relevant content.
+
+    In production this would be replaced by an LLM call:
         response = await llm.agenerate(
             prompt=f"Break this research query into 3-5 specific search tasks: {query}"
         )
-    
-    The heuristic version helps us understand the flow without LLM dependencies.
     """
-    # Extract key concepts from query using simple keyword analysis
-    keywords = query.lower().split()
-    
-    # Generate search strategies (in real system: LLM would do this better)
+    # Strip filler words to extract the core topic for sub-queries
+    filler = {"what", "are", "the", "how", "does", "do", "is", "a", "an",
+              "of", "in", "to", "and", "for", "with", "on", "by", "from"}
+    core_words = [w for w in query.split() if w.lower() not in filler]
+    core_topic = " ".join(core_words) if core_words else query
+
     steps = [
-        f"Search academic papers: {query}",
-        f"Look for recent trends related to: {', '.join(keywords[:3])}",
-        f"Find practical implementations/case studies",
-        f"Identify any contradictions in findings"
+        f"{query}",
+        f"recent advances {core_topic}",
+        f"practical applications {core_topic}",
+        f"challenges limitations {core_topic}",
     ]
-    
+
     if context:
-        steps.append(f"Filter results according to context: {context}")
-    
+        steps.append(f"{core_topic} {context}")
+
     return steps
 
 
@@ -872,6 +933,37 @@ async def _grounded_synthesize(results: list[str], query: str) -> str:
 
     except Exception as e:
         logger.warning(f"Grounded synthesis failed, will fall back to heuristic: {e}")
+        return ""
+
+
+async def _llm_write_report(query: str, synthesis: str) -> str:
+    """Write a polished final report from the synthesis using GPT-4o-mini."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        return ""
+
+    try:
+        from langchain_openai import ChatOpenAI
+
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3, api_key=api_key)
+
+        prompt = (
+            "You are a research report writer. Write a clear, well-structured research report "
+            "based on the synthesis below. The report should:\n"
+            "1. Open with a concise executive summary answering the research question\n"
+            "2. Present key findings in organised sections with headers\n"
+            "3. Include a conclusions section\n"
+            "4. Be written in plain English suitable for a technical audience\n\n"
+            f"Research Question: {query}\n\n"
+            f"Synthesis:\n{synthesis}\n\n"
+            "Report:"
+        )
+
+        response = await llm.ainvoke(prompt)
+        return response.content
+
+    except Exception as e:
+        logger.warning(f"LLM report writing failed, using synthesis directly: {e}")
         return ""
 
 
